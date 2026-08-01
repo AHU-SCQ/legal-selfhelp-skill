@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f3a5f">
+<title>法律自助助手</title>
+<link rel="stylesheet" href="/static/style.css?v=9">
+</head>
+<body>
+<div id="js-error-banner" class="js-error-banner" hidden></div>
+
+<header class="app-header">
+  <div class="header-inner">
+    <div class="brand">
+      <span class="logo">法</span>
+      <div class="brand-text">
+        <h1>法律自助助手</h1>
+        <p class="subtitle">自己打官司的辅助工具</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <button id="btn-features" class="btn-ghost" type="button">功能</button>
+      <button id="btn-clear" class="btn-clear" type="button">重新开始</button>
+    </div>
+  </div>
+</header>
+
+<section class="disclaimer">
+  <button id="disclaimer-toggle" class="disclaimer-toggle" type="button" aria-expanded="false">
+    ⚠ 重要提示（必读）
+  </button>
+  <div id="disclaimer-body" class="disclaimer-body" hidden>
+    <p>本工具是面向“自己打官司的人”的辅助工具，提供法律常识、程序指引、文书草拟与案件初步评估，<strong>不构成执业律师出具的法律意见</strong>，也不能替代执业律师的专业判断。</p>
+    <ul>
+      <li>所有胜诉可能性评估均为参考性判断，绝非结果保证。</li>
+      <li>涉及金额较大、人身自由、刑事风险、公司重大利益时，请在立案前、开庭前、签字前请执业律师把关。</li>
+      <li>法条引用以现行有效为目标，正式提交法院前请复核条文原文与现行效力。</li>
+    </ul>
+  </div>
+</section>
+
+<main id="chat" class="chat">
+  <div id="empty-state" class="empty-state">
+    <p class="empty-title">讲白话，我给你捋法律</p>
+    <p class="empty-sub">不会法律术语也没关系，像跟朋友聊天一样把事说出来就行。<br>点卡片看看是啥，或者直接在下面打字。</p>
+    <div id="hub" class="hub"></div>
+  </div>
+  <div id="messages" class="messages"></div>
+  <div id="typing" class="typing" hidden>
+    <span></span><span></span><span></span>
+    <em class="typing-text">正在分析，通常需要 15~30 秒，请稍候…</em>
+  </div>
+</main>
+
+<footer class="input-bar">
+  <div class="input-inner">
+    <textarea id="input" rows="1" placeholder="直接说事就行，比如：被人骗了钱怎么要回来" enterkeyhint="send"></textarea>
+    <button id="btn-send" class="btn-send" type="button">发送</button>
+  </div>
+</footer>
+
+<div id="toast" class="toast" hidden></div>
+
+<!-- 功能总览弹层 -->
+<div id="feature-modal" class="feature-modal" hidden>
+  <div class="feature-modal-inner">
+    <div class="feature-modal-head">
+      <h2>功能菜单</h2>
+      <button id="feature-close" class="feature-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div id="feature-modal-body" class="feature-modal-body"></div>
+  </div>
+</div>
+
+<!-- 单个功能详情弹层(点卡片后弹出,确认后再提问) -->
+<div id="detail-modal" class="feature-modal" hidden>
+  <div class="feature-modal-inner detail-inner">
+    <div class="feature-modal-head">
+      <h2 id="detail-title">功能</h2>
+      <button id="detail-close" class="feature-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="feature-modal-body">
+      <div class="detail-desc" id="detail-desc"></div>
+      <div class="detail-hint" id="detail-hint"></div>
+      <label class="detail-label" for="detail-prompt">说说你的情况（事实描述，可以改）</label>
+      <textarea id="detail-prompt" rows="4" class="detail-prompt"></textarea>
+      <div class="detail-actions">
+        <button id="detail-cancel" class="btn-ghost-dark" type="button">取消</button>
+        <button id="detail-start" class="btn-send" type="button">开始提问</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- 证据整理弹层 -->
+<div id="evidence-modal" class="feature-modal" hidden>
+  <div class="feature-modal-inner evidence-box">
+    <div class="feature-modal-head">
+      <h2>📎 证据整理</h2>
+      <button id="evidence-close" class="feature-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="feature-modal-body">
+      <p class="evidence-intro">像律师一样：上传证据 → 分类编号 → 查缺漏 → 生成证据目录 → 打包下载。证据只保存在你自己这台电脑/服务器上。</p>
+      <label for="evidence-context">案件背景（两三句话讲清情况和要证明什么）</label>
+      <textarea id="evidence-context" rows="3" placeholder="例：朋友2023年借我5万说好一年还，现在不还。要证明借款事实和约定还款时间。"></textarea>
+      <div class="evidence-upload">
+        <button id="evidence-pick" type="button">＋ 添加证据文件</button>
+        <span class="evidence-tip">图片/PDF/Word/Excel/录音/聊天记录导出；单个≤30MB，最多30个</span>
+      </div>
+      <input id="evidence-file" type="file" multiple hidden>
+      <ul id="evidence-list" class="evidence-list"></ul>
+      <div class="evidence-actions">
+        <button id="evidence-organize" type="button">开始整理</button>
+        <button id="evidence-download" type="button" disabled>打包下载</button>
+      </div>
+      <div id="evidence-status" class="evidence-status" hidden></div>
+      <div id="evidence-result" class="evidence-result" hidden></div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=9"></script>
+</body>
+</html>

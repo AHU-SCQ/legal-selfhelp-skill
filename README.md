@@ -86,3 +86,16 @@ legal-selfhelp/
 
 > 本技能为独立自包含工具，蒸馏自民商事诉讼实务与公开法律知识，不依赖外部联网后端；
 > 如需更强法条核验，可接入法律检索后端并按 [待核验] 规则标注。
+
+## Web 版（legal-selfhelp-web）
+
+把本 skill 变成可部署的网站：FastAPI 后端 + 移动端聊天界面 + 证据整理（上传 → 律师式分类编号 → 查缺漏 → 生成证据目录 → 打包下载）。详见 [legal-selfhelp-web/README.md](legal-selfhelp-web/README.md)。
+
+快速体验：
+```
+cd legal-selfhelp-web
+Copy-Item .env.example .env   # 填入 LLM_API_KEY
+pip install -r requirements.txt
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+浏览器打开 http://localhost:8000
