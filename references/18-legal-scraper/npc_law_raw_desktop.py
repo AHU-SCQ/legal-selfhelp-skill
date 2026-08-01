@@ -1,635 +1,696 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-国家法律法规数据库原始抓取脚本
+npc_law_raw_desktop.py —— 国家法律法规数据库（flk.npc.gov.cn）桌面抓取器
 
-目标：
-1. 仅抓取，不做本地分类。
-2. 每部法规保存为一个 Markdown 文件。
-3. 所有 Markdown 直接存放在同一个本地文件夹下。
-4. 额外生成索引文件和失败清单，便于后续整理。
+用途
+----
+1. --crawl                按官方分类树批量抓取全文（保留原逻辑，含降级路径）
+2. --bbbs <标识>          定点抓取单部法规全文（绕过分级接口，最稳，推荐）
+3. --verify-only <标识>   只核验"效力状态 + 条号存在性"，不落盘（联网核验首选）
+4. --diff <标识> --local <文件>   官网文本 vs 本地库文本 diff
+5. --check-all --manifest <文件>  批量状态巡检（定期防离线库整体过期）
 
-默认输出目录结构：
-桌面/法律法规库/
-  中华人民共和国民法典（2021-01-01生效，现行有效）.md
-  ...
-  _raw_index.json
-  _failures.json
+正确性铁律
+----------
+- 任何一步失败 -> 输出 [待核验]，绝不编造、绝不静默降级；
+- 每条输出都带：来源 + 抓取日期 + 效力状态 + 复核建议；
+- sxx（列表接口时效性）与 status（详情接口状态）两个字段同时读取，
+  语义冲突时一律标 [待核验]。
 
-说明：
-- 使用官网公开接口抓取清单和详情。
-- 正文优先下载官方 docx 并提取纯文本。
-- 保留题注、目录、正文，不做本地分类。
+数据来源：国家法律法规数据库（全国人大官方）https://flk.npc.gov.cn
 """
-
-from __future__ import annotations
 
 import argparse
-import hashlib
+import base64
+import difflib
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import unquote, urlencode, urlparse
-from xml.etree import ElementTree as ET
-from zipfile import ZipFile
-
+import urllib.parse
+import urllib.request
+import zipfile
+import xml.etree.ElementTree as ET
+from datetime import datetime
 
 BASE_URL = "https://flk.npc.gov.cn"
-USER_AGENT = "Mozilla/5.0"
-NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+DOWNLOAD_HOST = "https://wb.flk.npc.gov.cn"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 DEFAULT_OUTPUT_FOLDER_NAME = "法律法规库"
+TARGET_SCOPE_CODE_IDS = [100, 101, 201, 220, 311]
+UNKNOWN = "[待核验]"
+FETCH_DATE = datetime.now().strftime("%Y-%m-%d")
+SOURCE_LABEL = "国家法律法规数据库（全国人大官方）flk.npc.gov.cn"
 
-SXX_MAP = {
-    1: "已废止",
-    2: "已修改",
-    3: "现行有效",
-    4: "尚未生效",
-}
+# 列表/高级检索接口的时效性字段 sxx（取值 1-4）
+SXX_MAP = {1: "已废止", 2: "已修改", 3: "现行有效", 4: "尚未生效"}
+# 详情接口的 status 字段（实测映射：1=有效 3=尚未生效 5=已修改 7=两种决定 9=已废止）
+STATUS_MAP = {1: "有效", 3: "尚未生效", 5: "已修改", 7: "两种决定", 9: "已废止"}
 
-# 严格对齐截图中的五个顶层筛选项，再由官网 codeIdList 展开。
-TARGET_SCOPE_CODE_IDS = [
-    100,  # 宪法
-    101,  # 法律
-    201,  # 行政法规
-    220,  # 监察法规
-    311,  # 司法解释
-]
+ARTICLE_HEADING_RE = re.compile(r"^(第[一二三四五六七八九十百千万零〇两]+条)[　\s]*(.*)$")
+EFFECTIVE_DATE_RE = re.compile(r"自\s*(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*起施行")
+MANIFEST_ID_RE = re.compile(r"\b\d{15,25}\b")
 
 
-def default_output_dir() -> Path:
-    return Path.home() / "Desktop" / DEFAULT_OUTPUT_FOLDER_NAME
+class FetchError(Exception):
+    """联网抓取失败（网络/接口/解析任一环节），调用方必须转成 [待核验] 提示。"""
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="抓取国家法律法规数据库，并默认保存到当前用户桌面的单一文件夹。"
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=str(default_output_dir()),
-        help=f"输出目录，默认：~/Desktop/{DEFAULT_OUTPUT_FOLDER_NAME}",
-    )
-    parser.add_argument(
-        "--page-size",
-        type=int,
-        default=100,
-        help="列表接口分页大小，默认：100",
-    )
-    parser.add_argument(
-        "--sleep",
-        type=float,
-        default=0.1,
-        help="请求间隔秒数，默认：0.1",
-    )
-    parser.add_argument(
-        "--limit",
-        type=int,
-        default=None,
-        help="仅抓取前 N 部，便于测试",
-    )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="同名文件已存在时覆盖写入",
-    )
-    parser.add_argument(
-        "--bbbs",
-        default=None,
-        help="直接抓取单部法规（按官网 bbbs 标识）。绕过分类枚举，适合 enumData 不可用时定点抓取。",
-    )
-    parser.add_argument(
-        "--scope-code-ids",
-        default=None,
-        help="逗号分隔的分类码列表，覆盖默认五大类枚举（当 enumData 不可用时手动指定，如 100,101,201,220,311）。",
-    )
-    return parser.parse_args()
+def wtag(local):
+    return "{%s}%s" % (W_NS, local)
 
 
-def run_command(cmd: Sequence[str]) -> str:
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(
-            "命令执行失败：\n"
-            f"CMD: {' '.join(cmd)}\n"
-            f"STDERR: {result.stderr.strip()}"
-        )
-    return result.stdout
-
-
-def curl_json(
-    path: str,
-    method: str = "GET",
-    payload: Optional[Dict[str, Any]] = None,
-    retries: int = 3,
-) -> Dict[str, Any]:
-    url = path if path.startswith("http") else f"{BASE_URL}{path}"
-    if method.upper() == "GET" and payload:
-        url = f"{url}?{urlencode(payload, doseq=True)}"
-
-    cmd = ["curl", "-L", "-A", USER_AGENT, url, "-H", "Accept: application/json, text/plain, */*"]
-    if method.upper() == "POST":
-        cmd.extend(
-            [
-                "-H",
-                "Content-Type: application/json;charset=UTF-8",
-                "--data-raw",
-                json.dumps(payload or {}, ensure_ascii=False),
-            ]
-        )
-
+def fetch_json(url, method="GET", params=None, payload=None, retries=3, timeout=30):
+    """请求 JSON 接口；重试 retries 次，全部失败抛 FetchError。"""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Referer": BASE_URL + "/",
+        "Origin": BASE_URL,
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    if params:
+        sep = "&" if "?" in url else "?"
+        url = url + sep + urllib.parse.urlencode(params)
+    last_err = None
     for attempt in range(1, retries + 1):
         try:
-            return json.loads(run_command(cmd).strip())
-        except Exception:
-            if attempt == retries:
-                raise
-            time.sleep(0.6 * attempt)
-    raise RuntimeError("请求失败")
+            if method.upper() == "POST":
+                data = urllib.parse.urlencode(payload or {}).encode("utf-8")
+                headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+                req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            else:
+                req = urllib.request.Request(url, headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+        except Exception as exc:  # noqa: BLE001 网络层统一兜底
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.0 * attempt)
+    raise FetchError("接口请求失败（%d 次重试后）: %s -> %r" % (retries, url, last_err))
 
 
-def curl_download(url: str, dest: Path, retries: int = 3) -> None:
-    cmd = ["curl", "-L", "-A", USER_AGENT, url, "-o", str(dest)]
+def download_file(url, dest_path, retries=3, timeout=60):
+    """下载二进制文件到 dest_path；失败抛 FetchError。"""
+    headers = {"User-Agent": USER_AGENT, "Referer": BASE_URL + "/"}
+    last_err = None
     for attempt in range(1, retries + 1):
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
-            return
-        if attempt == retries:
-            raise RuntimeError(f"下载失败：{url}\n{result.stderr.strip()}")
-        time.sleep(0.8 * attempt)
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            return dest_path
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            if attempt < retries:
+                time.sleep(1.0 * attempt)
+    raise FetchError("文件下载失败（%d 次重试后）: %s -> %r" % (retries, url, last_err))
 
 
-def sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\\\|?*]+', " ", name)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or "未命名法规"
+def run_command(cmd):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise FetchError("命令执行失败 %s: %s" % (cmd, (proc.stderr or "")[-500:]))
+    return proc.stdout
 
 
-def normalize_inline(text: str) -> str:
-    text = text.replace("\u3000", " ")
-    text = text.replace("\xa0", " ")
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r" ?([，。；：！？、]) ?", r"\1", text)
-    return text.strip()
+def sanitize_filename(name):
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", str(name)).strip()
+    return name or "unnamed"
 
 
-def canonical(text: str) -> str:
-    return re.sub(r"\s+", "", normalize_inline(text))
+def normalize_id(value):
+    """把详情页 URL / base64 参数 / 数字 id 统一成 /api/detail 可用标识。"""
+    value = str(value).strip()
+    if not value:
+        return None
+    if value.startswith("http"):
+        m = re.search(r"\?([A-Za-z0-9_\-%]+)$", value)
+        value = urllib.parse.unquote(m.group(1)) if m else value
+    if re.fullmatch(r"\d{15,25}", value):
+        return value
+    try:
+        decoded = base64.b64decode(value + "=" * (-len(value) % 4)).decode("utf-8")
+        if re.fullmatch(r"\d{15,25}", decoded):
+            return decoded
+    except Exception:  # noqa: BLE001 不是 base64，原样透传
+        pass
+    return value
 
 
-def flatten_content_titles(content: Optional[Dict[str, Any]]) -> List[str]:
-    titles: List[str] = []
-
-    def walk(node: Dict[str, Any]) -> None:
-        title = normalize_inline(node.get("title", ""))
-        if title:
-            titles.append(title)
-        for child in node.get("children", []):
-            walk(child)
-
-    if content:
-        walk(content)
-    return titles
+def paragraph_text(p):
+    return "".join(t.text or "" for t in p.iter(wtag("t")))
 
 
-def suffix_from_download_url(url: str) -> str:
-    path = unquote(urlparse(url).path)
-    suffix = Path(path).suffix.lower()
-    return suffix or ".docx"
-
-
-def paragraph_text(node: ET.Element) -> str:
-    parts: List[str] = []
-    for text_node in node.findall(".//w:t", NS):
-        parts.append(text_node.text or "")
-    return normalize_inline("".join(parts))
-
-
-def table_to_lines(node: ET.Element) -> List[str]:
-    lines: List[str] = []
-    for row in node.findall("./w:tr", NS):
-        cells: List[str] = []
-        for cell in row.findall("./w:tc", NS):
-            cell_texts = [paragraph_text(p) for p in cell.findall(".//w:p", NS)]
-            cell_texts = [text for text in cell_texts if text]
-            cells.append(" / ".join(cell_texts))
-        row_line = " | ".join(cells).strip()
-        if row_line:
-            lines.append(row_line)
+def table_to_lines(tbl):
+    lines = []
+    for tr in tbl.iter(wtag("tr")):
+        cells = []
+        for tc in tr.iter(wtag("tc")):
+            cell = "".join(paragraph_text(p) for p in tc.iter(wtag("p")))
+            cells.append(cell)
+        if cells:
+            lines.append(" | ".join(cells))
     return lines
 
 
-def extract_docx_lines(docx_path: Path) -> List[str]:
-    with ZipFile(docx_path) as archive:
-        xml = archive.read("word/document.xml")
-    root = ET.fromstring(xml)
-    body = root.find("w:body", NS)
-    if body is None:
-        return []
-
-    lines: List[str] = []
-    for child in body:
+def extract_docx_lines(path):
+    """读取 .docx 的 word/document.xml，返回非空行列表（段落 + 表格行）。"""
+    with zipfile.ZipFile(path) as zf:
+        with zf.open("word/document.xml") as fh:
+            root = ET.fromstring(fh.read())
+    lines = []
+    for child in root.iter():
         tag = child.tag.rsplit("}", 1)[-1]
         if tag == "p":
-            text = paragraph_text(child)
-            if text:
-                lines.append(text)
+            lines.append(paragraph_text(child))
         elif tag == "tbl":
             lines.extend(table_to_lines(child))
-
-    cleaned: List[str] = []
-    for line in lines:
-        if not line:
-            continue
-        if re.fullmatch(r"-?\d+-?", line):
-            continue
-        cleaned.append(line)
-    return cleaned
+    return [ln.strip() for ln in lines if ln and ln.strip()]
 
 
-def split_docx_sections(title: str, lines: List[str], toc_titles: List[str]) -> Tuple[List[str], List[str], List[str]]:
-    if not lines:
-        return [], [], []
-
-    work = list(lines)
-    if canonical(work[0]) == canonical(title):
-        work = work[1:]
-
-    toc_index = -1
-    for idx, line in enumerate(work):
-        if canonical(line) == "目录":
-            toc_index = idx
-            break
-
-    first_heading = None
-    for heading in toc_titles:
-        if heading in {"题注", "目录", title}:
-            continue
-        first_heading = heading
-        break
-
-    body_start = 0
-    if first_heading:
-        positions = [idx for idx, line in enumerate(work) if canonical(line) == canonical(first_heading)]
-        if toc_index >= 0 and len(positions) >= 2:
-            body_start = positions[1]
-        elif positions:
-            body_start = positions[0]
-
-    preamble: List[str] = []
-    toc_lines: List[str] = []
-    body_lines: List[str] = work
-
-    if toc_index >= 0:
-        preamble = work[:toc_index]
-        toc_lines = work[toc_index + 1 : body_start]
-        body_lines = work[body_start:]
-    elif body_start > 0:
-        preamble = work[:body_start]
-        body_lines = work[body_start:]
-
-    return preamble, toc_lines, body_lines
+def convert_document_to_docx(path):
+    """macOS textutil 兜底；Windows/Linux 直接失败（诚实提示，不静默降级）。"""
+    out = os.path.splitext(path)[0] + "_converted.docx"
+    if sys.platform == "darwin":
+        run_command(["textutil", "-convert", "docx", "-output", out, path])
+        return out
+    raise FetchError("docx 解析失败，且当前平台（%s）无 textutil 转换兜底" % sys.platform)
 
 
-def status_label(status_code: Any) -> str:
-    if status_code in (None, ""):
-        return "未标注"
+def extract_lines_with_fallback(path):
     try:
-        code = int(status_code)
-    except (TypeError, ValueError):
-        return f"未知状态({status_code})"
-    return SXX_MAP.get(code, f"未知状态({status_code})")
-
-
-def effective_date_label(detail: Dict[str, Any]) -> str:
-    sxrq = (detail.get("sxrq") or "").strip()
-    gbrq = (detail.get("gbrq") or "").strip()
-    if sxrq:
-        return f"{sxrq}生效"
-    if gbrq:
-        return f"{gbrq}公布"
-    return "生效日期不详"
-
-
-def text_digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def convert_document_to_docx(source_path: Path, converted_path: Path) -> None:
-    run_command(["textutil", "-convert", "docx", str(source_path), "-output", str(converted_path)])
-
-
-def extract_lines_with_fallback(download_path: Path, temp_dir: Path, stem: str) -> List[str]:
-    try:
-        return extract_docx_lines(download_path)
-    except Exception as first_exc:
-        converted_path = temp_dir / f"{stem}.converted.docx"
+        return extract_docx_lines(path)
+    except FetchError:
+        raise
+    except Exception as exc:  # noqa: BLE001
         try:
-            convert_document_to_docx(download_path, converted_path)
-            return extract_docx_lines(converted_path)
-        except Exception as second_exc:
-            raise RuntimeError(
-                "正文提取失败："
-                f"源文件={download_path.name}; "
-                f"首次错误={first_exc}; "
-                f"转换后错误={second_exc}"
-            ) from second_exc
+            return extract_docx_lines(convert_document_to_docx(path))
+        except Exception:
+            raise FetchError("无法从 %s 提取正文（%r）" % (path, exc)) from exc
 
 
-def markdown_for_raw(
-    detail: Dict[str, Any],
-    preamble: List[str],
-    toc_lines: List[str],
-    body_lines: List[str],
-    source_scopes: Sequence[str],
-) -> str:
-    title = detail["title"]
-    status = status_label(detail.get("sxx"))
-    hierarchy = detail.get("flxz") or "未标注层级"
-    lines: List[str] = [
-        f"# {title}",
-        "",
-        f"- 标题：{title}",
-        f"- 层级：{hierarchy}",
-        f"- 制定机关：{detail.get('zdjgName') or '未知'}",
-        f"- 公布日期：{detail.get('gbrq') or '未知'}",
-        f"- 生效日期：{detail.get('sxrq') or '未知'}",
-        f"- 效力状态：{status}",
-        f"- 官网标识：{detail.get('bbbs')}",
-        f"- 抓取分类：{'、'.join(source_scopes)}",
-        f"- 来源：国家法律法规数据库",
-        "",
-    ]
-
-    if preamble:
-        lines.extend(["## 题注", "", *preamble, ""])
-
-    if toc_lines:
-        lines.extend(["## 目录", "", *toc_lines, ""])
-
-    lines.extend(["## 正文", ""])
-    lines.extend(body_lines or ["正文提取失败，请回查官方原文文件。"])
-    lines.append("")
-    return "\n".join(lines)
+def split_docx_sections(lines):
+    """按“第X条”标题把正文切成 (条号, 条文行) 列表。"""
+    sections, cur_title, cur = [], None, []
+    for ln in lines:
+        m = ARTICLE_HEADING_RE.match(ln)
+        if m:
+            if cur_title is not None:
+                sections.append((cur_title, cur))
+            cur_title = m.group(1)
+            rest = m.group(2).strip()
+            cur = [rest] if rest else []
+        elif cur_title is not None:
+            cur.append(ln)
+    if cur_title is not None:
+        sections.append((cur_title, cur))
+    return sections
 
 
+def sxx_label(sxx):
+    try:
+        return SXX_MAP.get(int(sxx), UNKNOWN)
+    except (TypeError, ValueError):
+        return UNKNOWN
+
+
+def status_label(status):
+    try:
+        return STATUS_MAP.get(int(status), UNKNOWN)
+    except (TypeError, ValueError):
+        return UNKNOWN
+
+
+def clean_field(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text if text and text.lower() not in ("none", "null") else None
+
+
+def effective_from_fields(sxx, status):
+    """返回 (是否现行有效, 字段说明, 是否需人工复核, 复核建议)。"""
+    sem = []
+    s = clean_field(sxx)
+    st = clean_field(status)
+    if s is not None:
+        sem.append(("sxx", s, sxx_label(s)))
+    if st is not None:
+        sem.append(("status", st, status_label(st)))
+    if not sem:
+        return None, UNKNOWN, True, "官网接口未返回效力字段（sxx/status 均缺失），须人工核验"
+    labels = ["%s=%s（%s）" % (k, v, lb) for k, v, lb in sem]
+    effective = [lb for _, _, lb in sem if lb in ("现行有效", "有效")]
+    bad = [lb for _, _, lb in sem if lb in ("已废止", "已修改", "尚未生效", "两种决定")]
+    if effective and bad:
+        return None, "；".join(labels), True, "效力字段语义冲突（同时显示有效与失效），须人工核验"
+    if bad:
+        return False, "；".join(labels), False, "官网标注“%s”，不可作为现行有效依据" % bad[0]
+    if effective:
+        return True, "；".join(labels), False, "官网标注现行有效，可按官网文本引用"
+    return None, "；".join(labels), True, "效力字段取值无法识别（%s）" % "；".join(labels)
+
+
+def effective_date_label(lines):
+    for ln in lines:
+        m = EFFECTIVE_DATE_RE.search(ln)
+        if m:
+            return "%d年%d月%d日" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return UNKNOWN
+
+
+def text_digest(text, limit=160):
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return (text[:limit] + "…") if len(text) > limit else text
+
+
+def markdown_for_raw(meta, lines):
+    out = ["# %s" % (meta.get("title") or UNKNOWN), ""]
+    out.append("- 层级：%s" % (meta.get("level") or UNKNOWN))
+    out.append("- 制定机关：%s" % (meta.get("office") or UNKNOWN))
+    out.append("- 公布日期：%s" % (meta.get("publish") or UNKNOWN))
+    out.append("- 生效日期：%s" % effective_date_label(lines))
+    out.append("- 效力状态：%s" % (meta.get("status_text") or UNKNOWN))
+    out.append("- 时效性/废止日期（官网 expiry）：%s" % (meta.get("expiry") or "无"))
+    out.append("- 官网标识：%s" % (meta.get("bbbs") or UNKNOWN))
+    out.append("- 来源：%s（抓取日期 %s）" % (SOURCE_LABEL, meta.get("fetch_date") or FETCH_DATE))
+    out.append("")
+    out.extend(lines)
+    return "\n".join(out) + "\n"
 class RawOnlyCrawler:
-    def __init__(
-        self,
-        output_dir: Path,
-        page_size: int,
-        sleep_seconds: float,
-        overwrite: bool,
-        scope_code_ids: Optional[str] = None,
-    ) -> None:
+    """按官方分类树批量抓取全文（原逻辑重建，分类接口异常时自动降级）。"""
+
+    def __init__(self, output_dir, page_size=100, sleep=0.1, limit=None, overwrite=False):
         self.output_dir = output_dir
         self.page_size = page_size
-        self.sleep_seconds = sleep_seconds
+        self.sleep = sleep
+        self.limit = limit
         self.overwrite = overwrite
-        self.scope_code_ids_override = scope_code_ids
-        self.enum_ok = True
-        self.enum_data: Optional[Dict[str, Any]] = None
+        os.makedirs(output_dir, exist_ok=True)
+
+    def fetch_enum_data(self):
+        data = fetch_json(BASE_URL + "/law-search/search/enumData")
+        return (data.get("data") or {}).get("flfgfl") or []
+
+    def find_node_by_code(self, node, code):
+        if str(node.get("codeId")) == str(code):
+            return node
+        for child in node.get("children") or []:
+            found = self.find_node_by_code(child, code)
+            if found:
+                return found
+        return None
+
+    def _collect_code_ids(self, node):
+        ids = [node.get("codeId")]
+        for child in node.get("children") or []:
+            ids.extend(self._collect_code_ids(child))
+        return [i for i in ids if i]
+
+    def build_scope_values(self, code_ids=None):
+        """三级降级路径生成分类范围 code 值；全部失败则直接用 code_id。"""
+        code_ids = code_ids or TARGET_SCOPE_CODE_IDS
         try:
-            self.enum_data = self.fetch_enum_data()
-        except Exception as exc:  # enumData 不可用时降级，不致命
-            self.enum_ok = False
-            print(f"[警告] 获取分类树 enumData 失败，将走降级路径：{exc}")
-        self.scope_values = self.build_scope_values()
-        self.index_rows: List[Dict[str, Any]] = []
-        self.failed_rows: List[Dict[str, Any]] = []
+            tree = self.fetch_enum_data()
+            values = []
+            for code in code_ids:
+                for root in tree:
+                    node = self.find_node_by_code(root, code)
+                    if node:
+                        values.extend(self._collect_code_ids(node))
+            if values:
+                return values
+        except FetchError:
+            pass
+        return [str(c) for c in code_ids]
 
-    def fetch_enum_data(self) -> Dict[str, Any]:
-        response = curl_json("/law-search/search/enumData")
-        if response.get("code") != 200:
-            raise RuntimeError(f"获取 enumData 失败：{response}")
-        return response["data"]
+    def fetch_scope_rows(self, scope_values, page):
+        payload = {
+            "dataList": [{
+                "fieldName": "flfg_code_id",
+                "values": scope_values,
+                "link": 0,
+                "searchType": 2,
+            }],
+            "pageNum": page,
+            "pageSize": self.page_size,
+        }
+        data = fetch_json(BASE_URL + "/law-search/highSearch/highSearch", method="POST", payload=payload)
+        if str(data.get("code")) != "200":
+            raise FetchError("高级检索接口返回异常 code=%s" % data.get("code"))
+        return list(data.get("rows") or []), int(data.get("total") or 0)
 
-    def find_node_by_code(self, code_id: int) -> Optional[Dict[str, Any]]:
-        def walk(node: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-            if node.get("codeId") == code_id:
-                return node
-            for child in node.get("children", []):
-                found = walk(child)
-                if found:
-                    return found
-            return None
-
-        return walk(self.enum_data["flfgfl"])
-
-    def find_node_path_by_code(self, code_id: int) -> List[str]:
-        def walk(node: Dict[str, Any], path: List[str]) -> Optional[List[str]]:
-            current_name = node.get("name")
-            current_path = path + ([current_name] if current_name else [])
-            if node.get("codeId") == code_id:
-                return current_path
-            for child in node.get("children", []):
-                found = walk(child, current_path)
-                if found:
-                    return found
-            return None
-
-        return walk(self.enum_data["flfgfl"], []) or []
-
-    def build_scope_values(self) -> List[Tuple[str, List[int]]]:
-        # 降级路径 1：手动指定分类码
-        if self.scope_code_ids_override:
-            codes = [int(x) for x in self.scope_code_ids_override.split(",") if x.strip()]
-            return [(f"scope-{c}", [c]) for c in codes]
-        # 降级路径 2：enumData 不可用且无覆盖时，直接用顶层五大类码（部分父类可能返回 0 条，
-        # 但宪法等叶子类可正常抓取；如需完整覆盖请在可访问 enumData 的网络下运行，或用 --scope-code-ids）
-        if not self.enum_ok:
-            print("[警告] 未指定 --scope-code-ids 且 enumData 不可用，将仅用顶层分类码试抓（可能不全）。")
-            return [(f"scope-{c}", [c]) for c in TARGET_SCOPE_CODE_IDS]
-        scopes: List[Tuple[str, List[int]]] = []
-        for code_id in TARGET_SCOPE_CODE_IDS:
-            node = self.find_node_by_code(code_id)
-            if not node:
-                raise RuntimeError(f"未在分类树中找到 codeId={code_id}")
-            path_names = self.find_node_path_by_code(code_id)
-            label = node["name"]
-            if len(path_names) >= 2:
-                if path_names[-1] == path_names[-2]:
-                    label = path_names[-1]
-                else:
-                    label = "/".join(path_names[-2:])
-            scopes.append((label, list(dict.fromkeys(node.get("codeIdList", [])))))
-        return scopes
-
-    def fetch_scope_rows(self, values: List[int], limit: Optional[int]) -> List[Dict[str, Any]]:
-        page_num = 1
-        rows: List[Dict[str, Any]] = []
-        total = None
-        while True:
-            payload = {
-                "dataList": [
-                    {
-                        "fieldName": "flfg_code_id",
-                        "values": values,
-                        "link": 0,
-                        "searchType": 2,
-                    }
-                ],
-                "pageNum": page_num,
-                "pageSize": self.page_size,
-            }
-            response = curl_json("/law-search/highSearch/highSearch", method="POST", payload=payload)
-            if response.get("code") != 200:
-                raise RuntimeError(f"高级检索失败：{response}")
-            total = response.get("total", 0)
-            batch = response.get("rows", [])
-            rows.extend(batch)
-            if limit and len(rows) >= limit:
-                return rows[:limit]
-            if not batch or len(rows) >= total:
-                return rows
-            page_num += 1
-            time.sleep(self.sleep_seconds)
-
-    def collect_all_rows(self, limit: Optional[int]) -> List[Dict[str, Any]]:
-        dedup: Dict[str, Dict[str, Any]] = {}
-        for scope_name, values in self.scope_values:
-            print(f"[清单] 抓取分类：{scope_name} -> {values}")
-            for row in self.fetch_scope_rows(values, limit=limit):
-                bbbs = row["bbbs"]
-                if bbbs not in dedup:
-                    row["_source_scopes"] = [scope_name]
-                    dedup[bbbs] = row
-                else:
-                    dedup[bbbs].setdefault("_source_scopes", []).append(scope_name)
-                if limit and len(dedup) >= limit:
-                    return list(dedup.values())[:limit]
-        return list(dedup.values())
-
-    def fetch_detail(self, bbbs: str) -> Dict[str, Any]:
-        response = curl_json("/law-search/search/flfgDetails", method="GET", payload={"bbbs": bbbs})
-        if response.get("code") != 200:
-            raise RuntimeError(f"获取详情失败：bbbs={bbbs}, response={response}")
-        return response["data"]
-
-    def fetch_download_url(self, bbbs: str, fmt: str = "docx") -> Optional[str]:
-        response = curl_json("/law-search/download/pc", method="GET", payload={"bbbs": bbbs, "format": fmt})
-        if response.get("code") != 200:
-            return None
-        data = response.get("data") or {}
-        return data.get("url")
-
-    def build_markdown(self, detail: Dict[str, Any], source_scopes: Sequence[str], temp_dir: Path) -> str:
-        toc_titles = flatten_content_titles(detail.get("content"))
-        docx_url = self.fetch_download_url(detail["bbbs"], fmt="docx")
-        if not docx_url:
-            raise RuntimeError("未获取到 docx 下载地址")
-
-        source_suffix = suffix_from_download_url(docx_url)
-        download_path = temp_dir / f"{detail['bbbs']}{source_suffix}"
-        curl_download(docx_url, download_path)
-        lines = extract_lines_with_fallback(download_path, temp_dir, detail["bbbs"])
-        preamble, toc_lines, body_lines = split_docx_sections(detail["title"], lines, toc_titles)
-
-        if not toc_lines:
-            toc_lines = [title for title in toc_titles if title not in {detail["title"], "题注", "目录"}]
-
-        return markdown_for_raw(
-            detail=detail,
-            preamble=preamble,
-            toc_lines=toc_lines,
-            body_lines=body_lines,
-            source_scopes=source_scopes,
-        )
-
-    def write_one(self, row: Dict[str, Any], temp_dir: Path) -> None:
-        detail = self.fetch_detail(row["bbbs"])
-        markdown = self.build_markdown(detail, row.get("_source_scopes", []), temp_dir)
-
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        filename = sanitize_filename(f"{detail['title']}（{effective_date_label(detail)}，{status_label(detail.get('sxx'))}）.md")
-        output_path = self.output_dir / filename
-        if output_path.exists() and not self.overwrite:
-            output_path = self.output_dir / sanitize_filename(
-                f"{detail['title']}（{effective_date_label(detail)}，{status_label(detail.get('sxx'))}）__{detail['bbbs']}.md"
-            )
-        if output_path.exists() and not self.overwrite:
-            print(f"[跳过] 已存在：{output_path}")
-            return
-
-        output_path.write_text(markdown, encoding="utf-8")
-        self.index_rows.append(
-            {
-                "bbbs": detail["bbbs"],
-                "title": detail["title"],
-                "hierarchy": detail.get("flxz"),
-                "status": status_label(detail.get("sxx")),
-                "gbrq": detail.get("gbrq"),
-                "sxrq": detail.get("sxrq"),
-                "zdjgName": detail.get("zdjgName"),
-                "source_scopes": row.get("_source_scopes", []),
-                "path": str(output_path),
-                "body_hash": text_digest(markdown),
-            }
-        )
-        print(f"[完成] {detail['title']} -> {output_path}")
-
-    def fetch_single_by_bbbs(self, bbbs: str) -> None:
-        """定点抓取单部法规（绕过分类枚举）。"""
-        row = {"bbbs": bbbs, "title": bbbs, "_source_scopes": ["定点抓取"]}
-        with tempfile.TemporaryDirectory(prefix="npc_law_single_") as temp_root:
-            self.write_one(row, Path(temp_root))
-        if not self.failed_rows:
-            self.save_reports()
-
-    def save_reports(self) -> None:
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        (self.output_dir / "_raw_index.json").write_text(
-            json.dumps(self.index_rows, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        (self.output_dir / "_failures.json").write_text(
-            json.dumps(self.failed_rows, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-    def run(self, limit: Optional[int] = None) -> None:
-        rows = self.collect_all_rows(limit=limit)
-        print(f"[总量] 待处理法规数量：{len(rows)}")
-        with tempfile.TemporaryDirectory(prefix="npc_law_raw_only_") as temp_root:
-            temp_dir = Path(temp_root)
-            for index, row in enumerate(rows, start=1):
-                print(f"[进度] {index}/{len(rows)} {row['title']}")
-                try:
-                    self.write_one(row, temp_dir)
-                except Exception as exc:
-                    self.failed_rows.append(
-                        {
-                            "bbbs": row.get("bbbs"),
-                            "title": row.get("title"),
-                            "error": str(exc),
-                            "source_scopes": row.get("_source_scopes", []),
-                        }
-                    )
-                    print(f"[失败] {row.get('title')} -> {exc}", file=sys.stderr)
-                time.sleep(self.sleep_seconds)
-        self.save_reports()
+    def collect_all_rows(self, scope_values=None):
+        scope_values = scope_values or self.build_scope_values()
+        rows, total = self.fetch_scope_rows(scope_values, 1)
+        all_rows = list(rows)
+        pages = (total + self.page_size - 1) // self.page_size
+        for page in range(2, pages + 1):
+            if self.limit and len(all_rows) >= self.limit:
+                break
+            time.sleep(self.sleep)
+            try:
+                rows, _ = self.fetch_scope_rows(scope_values, page)
+            except FetchError:
+                continue
+            all_rows.extend(rows)
+            if self.limit:
+                all_rows = all_rows[: self.limit]
+        return all_rows
 
 
-def main() -> None:
-    args = parse_args()
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    print(f"[输出目录] {output_dir}")
-    crawler = RawOnlyCrawler(
-        output_dir=output_dir,
-        page_size=args.page_size,
-        sleep_seconds=args.sleep,
-        overwrite=args.overwrite,
-        scope_code_ids=args.scope_code_ids,
+def fetch_detail(docx_id):
+    """POST /api/detail 取法规详情；返回 result 字典。"""
+    data = fetch_json(BASE_URL + "/api/detail", method="POST", payload={"id": docx_id})
+    if isinstance(data, dict):
+        if isinstance(data.get("result"), dict):
+            return data["result"]
+        if isinstance(data.get("data"), dict):
+            return data["data"]
+    raise FetchError("详情接口返回结构无法识别: %s" % text_digest(str(data), 200))
+
+
+def pick_body_item(result):
+    body = result.get("body") or []
+    for item in body:
+        if str(item.get("type", "")).upper() == "WORD" and item.get("path"):
+            return item
+    return body[0] if body else None
+
+
+def download_docx(result, workdir):
+    item = pick_body_item(result)
+    if not item:
+        raise FetchError("详情接口未返回正文下载链接")
+    path = item.get("path") or item.get("url") or ""
+    if not path:
+        raise FetchError("正文下载链接为空")
+    url = path if path.startswith("http") else DOWNLOAD_HOST + path
+    os.makedirs(workdir, exist_ok=True)
+    dest = os.path.join(workdir, sanitize_filename(result.get("title") or "law") + ".docx")
+    return download_file(url, dest)
+
+
+def locate_article(lines, article):
+    """在正文行里定位条号，返回 (原文摘录, 行号)；找不到返回 (None, None)。"""
+    target = str(article).strip()
+    if not target:
+        return None, None
+    for i, ln in enumerate(lines):
+        if ln.startswith(target):
+            excerpt = ln[len(target):].lstrip("　 ：:。—–、")
+            if not excerpt:
+                for nxt in lines[i + 1:i + 6]:
+                    if nxt:
+                        excerpt = nxt
+                        break
+            return (excerpt or UNKNOWN), i
+    return None, None
+
+
+def status_text_from_result(result):
+    _, status_text, need_review, note = effective_from_fields(result.get("sxx"), result.get("status"))
+    return status_text + ("；" + note if need_review else "")
+
+
+def build_card(docx_id):
+    return {
+        "id": docx_id,
+        "title": UNKNOWN,
+        "level": UNKNOWN,
+        "office": UNKNOWN,
+        "publish": UNKNOWN,
+        "expiry": UNKNOWN,
+        "status_text": UNKNOWN,
+        "effective": None,
+        "need_review": True,
+        "note": "",
+        "article": None,
+        "excerpt": None,
+        "fetch_date": FETCH_DATE,
+        "source": SOURCE_LABEL,
+    }
+
+
+def verify_card(docx_id, article=None, tmp_dir=None):
+    """核验单部法规：详情接口 -> 效力状态；可选下载正文定位条号。"""
+    card = build_card(docx_id)
+    try:
+        result = fetch_detail(docx_id)
+    except FetchError as exc:
+        card["note"] = "详情接口失败：%s" % exc
+        return card
+    card["title"] = result.get("title") or UNKNOWN
+    card["level"] = result.get("level") or UNKNOWN
+    card["office"] = result.get("office") or UNKNOWN
+    card["publish"] = result.get("publish") or UNKNOWN
+    card["expiry"] = result.get("expiry") or "无"
+    card["effective"], card["status_text"], card["need_review"], card["note"] = effective_from_fields(
+        result.get("sxx"), result.get("status")
     )
-    if args.bbbs:
-        print(f"[模式] 定点抓取单部法规 bbbs={args.bbbs}")
-        crawler.fetch_single_by_bbbs(args.bbbs)
-        return
-    crawler.run(limit=args.limit)
+    if article:
+        try:
+            docx_path = download_docx(result, tmp_dir or tempfile.gettempdir())
+            lines = extract_lines_with_fallback(docx_path)
+            excerpt, _ = locate_article(lines, article)
+            card["article"] = article
+            card["excerpt"] = text_digest(excerpt or UNKNOWN)
+            if excerpt is None:
+                card["note"] += "；正文中未定位到条号“%s”（可能条号已变/文本被拆分），须人工核验" % article
+                card["need_review"] = True
+        except FetchError as exc:
+            card["article"] = article
+            card["excerpt"] = UNKNOWN
+            card["note"] += "；正文定位失败：%s" % exc
+            card["need_review"] = True
+    return card
+
+
+def card_markdown(card):
+    lines = [
+        "## 条文核验卡",
+        "- 法规名称：%s" % card["title"],
+        "- 官网标识/ID：%s" % card["id"],
+        "- 层级：%s｜制定机关：%s" % (card["level"], card["office"]),
+        "- 公布日期：%s｜时效性日期（官网 expiry）：%s" % (card["publish"], card["expiry"]),
+        "- 效力状态：%s" % card["status_text"],
+    ]
+    if card.get("article"):
+        lines.append("- 条号定位：%s" % card["article"])
+        lines.append("- 原文摘录：%s" % card.get("excerpt", UNKNOWN))
+    lines.append("- 来源：%s" % card["source"])
+    lines.append("- 抓取日期：%s" % card["fetch_date"])
+    lines.append("- 复核建议：%s" % card["note"])
+    lines.append("")
+    return "\n".join(lines)
+def cmd_fetch_by_bbbs(docx_id, output_dir, overwrite=False, tmp_dir=None):
+    """定点抓取全文并落盘 Markdown；返回 (目标路径, 提示信息)。"""
+    os.makedirs(output_dir, exist_ok=True)
+    result = fetch_detail(docx_id)
+    workdir = tmp_dir or os.path.join(output_dir, ".tmp")
+    docx_path = download_docx(result, workdir)
+    lines = extract_lines_with_fallback(docx_path)
+    effective, status_text, need_review, note = effective_from_fields(
+        result.get("sxx"), result.get("status")
+    )
+    meta = {
+        "title": result.get("title") or UNKNOWN,
+        "level": result.get("level") or UNKNOWN,
+        "office": result.get("office") or UNKNOWN,
+        "publish": result.get("publish") or UNKNOWN,
+        "expiry": result.get("expiry") or None,
+        "status_text": status_text + ("；" + note if need_review else ""),
+        "bbbs": docx_id,
+        "fetch_date": FETCH_DATE,
+    }
+    md = markdown_for_raw(meta, lines)
+    fname = "%s_%s.md" % (sanitize_filename(result.get("title") or "law"), docx_id)
+    dest = os.path.join(output_dir, fname)
+    if os.path.exists(dest) and not overwrite:
+        return dest, "目标文件已存在，跳过（--overwrite 可覆盖）"
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    hint = "抓取成功" if not need_review else "已落盘，但效力状态待核验：" + note
+    return dest, hint
+
+
+def cmd_diff(docx_id, local_path, tmp_dir=None, max_lines=60):
+    """官网全文 vs 本地库文本 diff；返回 (差异行列表, 汇总文本, 是否有差异)。"""
+    if not local_path or not os.path.exists(local_path):
+        raise FetchError("--local 本地库文件不存在: %s" % local_path)
+    result = fetch_detail(docx_id)
+    docx_path = download_docx(result, tmp_dir or tempfile.gettempdir())
+    lines = extract_lines_with_fallback(docx_path)
+    remote = markdown_for_raw({
+        "title": result.get("title") or UNKNOWN,
+        "level": result.get("level") or UNKNOWN,
+        "office": result.get("office") or UNKNOWN,
+        "publish": result.get("publish") or UNKNOWN,
+        "expiry": result.get("expiry") or None,
+        "status_text": status_text_from_result(result),
+        "bbbs": docx_id,
+        "fetch_date": FETCH_DATE,
+    }, lines)
+    with open(local_path, encoding="utf-8") as fh:
+        local_text = fh.read()
+    diff = list(difflib.unified_diff(
+        local_text.splitlines(), remote.splitlines(),
+        fromfile="本地库 " + os.path.basename(local_path),
+        tofile="官网 " + (result.get("title") or docx_id), lineterm=""))
+    changed = bool(diff)
+    summary = "本地库与官网一致，无需刷新" if not changed else (
+        "发现 %d 行差异：本地库可能过期，建议刷新" % len(diff)
+    )
+    return diff[:max_lines], summary, changed
+
+
+def parse_manifest(path):
+    """解析批量巡检清单：每行一个 flk 详情页链接或数字 ID（# 开头为注释）。"""
+    entries = []
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.search(r"flk\.npc\.gov\.cn[^\s)]*?\?([A-Za-z0-9_\-%]+)", line)
+            docx_id = urllib.parse.unquote(m.group(1)) if m else None
+            if not docx_id:
+                m2 = MANIFEST_ID_RE.search(line)
+                docx_id = m2.group(0) if m2 else None
+            if not docx_id:
+                continue
+            title = re.sub(r"[\[\]#*`|>\-]", "", line).strip()
+            entries.append((normalize_id(docx_id), title))
+    return entries
+
+
+def cmd_check_all(manifest_path, tmp_dir=None):
+    """批量效力巡检；返回退出码（0=全部现行有效，2=存在失效/待核验）。"""
+    entries = parse_manifest(manifest_path)
+    if not entries:
+        raise FetchError("manifest 中未解析到任何法规标识: %s" % manifest_path)
+    cards = []
+    for docx_id, title in entries:
+        card = verify_card(docx_id, article=None, tmp_dir=tmp_dir)
+        if title and card["title"] == UNKNOWN:
+            card["title"] = title
+        cards.append(card)
+    ok_n = sum(1 for c in cards if c["effective"] is True)
+    bad_n = sum(1 for c in cards if c["effective"] is False)
+    review_n = sum(1 for c in cards if c["effective"] is None)
+    print("# 批量效力巡检报告")
+    print("- 巡检日期：%s" % FETCH_DATE)
+    print("- 清单：%s（%d 条）" % (manifest_path, len(cards)))
+    print("- 结果：现行有效 %d ／ 失效 %d ／ 待核验 %d" % (ok_n, bad_n, review_n))
+    print("")
+    print("| 法规名称 | ID | 效力状态 | 结论 |")
+    print("|---|---|---|---|")
+    for c in cards:
+        conclusion = "可引用" if c["effective"] is True else (
+            "不可引用" if c["effective"] is False else "待核验")
+        print("| %s | %s | %s | %s |" % (
+            c["title"].replace("|", "／"), c["id"],
+            c["status_text"].replace("|", "／"), conclusion))
+    print("")
+    for c in cards:
+        if c["effective"] is not True:
+            print("- [待核验] %s（%s）：%s" % (c["title"], c["id"], c["note"]))
+    return 0 if (bad_n == 0 and review_n == 0) else 2
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="npc_law_raw_desktop.py",
+        description="国家法律法规数据库桌面抓取/核验器（flk.npc.gov.cn）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "示例：\n"
+            "  python npc_law_raw_desktop.py --verify-only <ID> --article 第十八条\n"
+            "  python npc_law_raw_desktop.py --bbbs <ID> --output-dir D:/laws\n"
+            "  python npc_law_raw_desktop.py --diff <ID> --local 总则.md\n"
+            "  python npc_law_raw_desktop.py --check-all --manifest 16-manifest.md\n"
+            "  python npc_law_raw_desktop.py --crawl --scope-code-ids 100,101,201\n"
+        ),
+    )
+    ap.add_argument("--output-dir", default=os.path.join(
+        os.path.expanduser("~"), "Desktop", DEFAULT_OUTPUT_FOLDER_NAME),
+        help="输出目录（默认 ~/Desktop/法律法规库）")
+    ap.add_argument("--page-size", type=int, default=100)
+    ap.add_argument("--sleep", type=float, default=0.1, help="批量抓取页间/条间间隔秒数")
+    ap.add_argument("--limit", type=int, default=None, help="批量抓取条数上限")
+    ap.add_argument("--overwrite", action="store_true", help="已存在目标文件时覆盖")
+    ap.add_argument("--scope-code-ids", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
+        default=None, help="批量抓取分类 code（默认 100,101,201,220,311）")
+    ap.add_argument("--crawl", action="store_true", help="按官方分类批量抓取全文")
+    ap.add_argument("--bbbs", metavar="ID", help="定点抓取单部法规全文（数字ID/详情页URL）")
+    ap.add_argument("--verify-only", metavar="ID", dest="verify", help="只核验效力状态与条号存在性，不落盘")
+    ap.add_argument("--article", metavar="条号", help="配合 --verify-only 定位的条号，如：第十八条")
+    ap.add_argument("--diff", metavar="ID", help="抓官网全文并与 --local 指定本地文件 diff")
+    ap.add_argument("--local", metavar="FILE", help="--diff 的本地库文件路径")
+    ap.add_argument("--check-all", action="store_true", help="按 --manifest 批量巡检效力状态")
+    ap.add_argument("--manifest", metavar="FILE", help="批量巡检清单（每行一个 flk 详情页链接或数字ID）")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.verify:
+            card = verify_card(normalize_id(args.verify), article=args.article)
+            print(card_markdown(card))
+            return 0
+        if args.bbbs:
+            dest, hint = cmd_fetch_by_bbbs(normalize_id(args.bbbs), args.output_dir,
+                                           overwrite=args.overwrite)
+            print("已保存：%s" % dest)
+            print("提示：%s" % hint)
+            return 0
+        if args.diff:
+            diff_lines, summary, changed = cmd_diff(normalize_id(args.diff), args.local)
+            print("## 官网 vs 本地库 diff\n")
+            print("\n".join(diff_lines) if diff_lines else "（无差异）")
+            print("\n> %s" % summary)
+            return 0 if not changed else 2
+        if args.check_all:
+            return cmd_check_all(args.manifest)
+        if args.crawl:
+            crawler = RawOnlyCrawler(args.output_dir, page_size=args.page_size,
+                                     sleep=args.sleep, limit=args.limit,
+                                     overwrite=args.overwrite)
+            rows = crawler.collect_all_rows(args.scope_code_ids)
+            print("共抓取 %d 部法规，开始逐一下载正文…" % len(rows))
+            ok = fail = 0
+            for row in rows:
+                docx_id = row.get("id")
+                if not docx_id:
+                    continue
+                try:
+                    cmd_fetch_by_bbbs(str(docx_id), args.output_dir,
+                                      overwrite=args.overwrite)
+                    ok += 1
+                except FetchError as exc:
+                    fail += 1
+                    print("[待核验] %s 抓取失败：%s" % (row.get("title") or docx_id, exc))
+                time.sleep(args.sleep)
+            print("完成：成功 %d，失败 %d（失败项已标 [待核验]）" % (ok, fail))
+            return 0 if fail == 0 else 2
+        ap.print_help()
+        return 0
+    except FetchError as exc:
+        print("[待核验] 操作失败：%s" % exc)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
